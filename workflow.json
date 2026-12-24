@@ -1,0 +1,128 @@
+{
+  "name": "Rejected Lot Order Tracing",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": false,
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none"
+  },
+  "nodes": [
+    {
+      "id": "2d39acdd-9364-4a9a-bfd3-000000000001",
+      "name": "Start Lot Trace",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "2d39acdd-9364-4a9a-bfd3-000000000002",
+      "name": "Incident Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        230,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c={spreadsheetId:'',incidentId:''};\nif(!/^[\\w-]{15,}$/.test(c.spreadsheetId)||!c.incidentId.trim()) throw Error('Enter the spreadsheet ID and quality incident ID.');\nconst ranges=[\"'Quality Incidents'!A:G\",\"'Lot Allocations'!A:H\",\"'Shipment Lines'!A:H\"];\nreturn [{json:{incidentId:c.incidentId.trim().normalize('NFC'),url:'https://sheets.googleapis.com/v4/spreadsheets/'+c.spreadsheetId+'/values:batchGet?'+ranges.map(r=>'ranges='+encodeURIComponent(r)).join('&')+'&valueRenderOption=UNFORMATTED_VALUE'}}];"
+      }
+    },
+    {
+      "id": "2d39acdd-9364-4a9a-bfd3-000000000003",
+      "name": "Read Quality and Logistics Records",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        470,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "2d39acdd-9364-4a9a-bfd3-000000000004",
+      "name": "Affected Orders Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        710,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const {incidentId}=$('Incident Settings').first().json;\nconst response=$input.first().json;\nconst result=(state,message,details={})=>[{json:{incidentId,state,message,...details}}];\nconst sources=response.body?.valueRanges;\nif(response.error||response.statusCode!==200||!Array.isArray(sources)||sources.length!==3) return result('source_unavailable','Unable to read quality, warehouse and shipping logs.');\nconst names=['Quality Incidents','Lot Allocations','Shipment Lines'];\nconst schemas=[\n ['Incident ID','SKU','Lot ID','Quality Decision','Reason','Inspection Reference','Quality Owner'],\n ['Allocation ID','SKU','Lot ID','Order ID','Order Line','Quantity','Allocation Status','Warehouse Owner'],\n ['Shipment Line ID','Allocation ID','SKU','Lot ID','Quantity','Shipment Status','Shipment Reference','Shipping Owner'],\n];\nconst clean=x=>String(x??'').trim().normalize('NFC');\nconst quantity=x=>/^[1-9]\\d{0,8}$/.test(x)?Number(x):NaN;\nconst parsed=[];\nfor(const [i,t] of sources.entries()){\n const grid=t?.values;\n const labels=Array.isArray(grid?.[0])?grid[0].map(clean):[];\n if(schemas[i].some(h=>labels.filter(x=>x===h).length!==1)) return result('schema_error','Missing or duplicate headers.',{source:names[i],expected:schemas[i]});\n const columns=schemas[i].map(h=>labels.indexOf(h));\n parsed.push(grid.slice(1).map((row,j)=>({row:j+2,v:columns.map(k=>clean(row?.[k]))})).filter(x=>x.v.some(Boolean)));\n}\nconst [quality,allocations,shipments]=parsed;\nconst incident=quality.filter(r=>r.v[0]===incidentId);\nif(incident.length!==1) return result('invalid_incident','Expected exactly one quality record for this incident.');\nconst [,sku,lot,decision,cause,qualityRef,qualityOwner]=incident[0].v;\nif(decision!=='Rejected'||!sku||!lot||!cause||!qualityRef||!qualityOwner) return result('quality_unconfirmed','Check the rejection decision, inspection details and owner.');\nconst context={sku,lot,cause,qualityRef,qualityOwner};\nconst ambiguous=[];\nconst impacts=[];\nconst reviews=[];\nconst countIds=rows=>{const counts=new Map();for(const {v} of rows)if(v[0])counts.set(v[0],(counts.get(v[0])??0)+1);return counts;};\nconst allocationCounts=countIds(allocations),shipmentCounts=countIds(shipments);\nconst affectedAllocations=allocations.filter(({v})=>v[1]===sku&&v[2]===lot);\nconst relevantIds=new Set(affectedAllocations.map(({v})=>v[0]).filter(Boolean));\nconst byAllocation=new Map();\nfor(const r of shipments){\n const [,id,product,batch]=r.v;\n if((!product||!batch)&&(!product||product===sku)&&(!batch||batch===lot)&&!relevantIds.has(id)) ambiguous.push({source:names[2],row:r.row});\n if(product===sku&&batch===lot&&!relevantIds.has(id)) reviews.push({code:'shipment_without_allocation',row:r.row,source:names[2],shipmentRef:r.v[6]||null,owner:r.v[7]||qualityOwner});\n if(!relevantIds.has(id))continue;\n const list=byAllocation.get(id)??[];list.push(r);byAllocation.set(id,list);\n}\nfor(const r of allocations){\n const [id,product,batch,order,line,units,status,owner]=r.v;\n if((!product||!batch)&&(!product||product===sku)&&(!batch||batch===lot)) ambiguous.push({source:names[1],row:r.row});\n if(product!==sku||batch!==lot)continue;\n const qty=quantity(units),links=byAllocation.get(id)??[];\n const review=(code,where=r.row,source=names[1],responsible=owner)=>reviews.push({code,row:where,source,order:order||null,line:line||null,allocationId:id||null,owner:responsible||qualityOwner});\n if(!id||allocationCounts.get(id)!==1||!order||!line||!owner||!Number.isFinite(qty)||!['Allocated','Cancelled'].includes(status)){review('invalid_allocation');continue;}\n let shipped=0,uncertain=false;\n const refs=[];\n const shippingOwners=new Set();\n for(const s of links){\n   const [shipId,,sSku,sLot,sUnits,sState,ref,sOwner]=s.v;\n   const q=quantity(sUnits);\n   if(!shipId||shipmentCounts.get(shipId)!==1||sSku!==sku||sLot!==lot||!Number.isFinite(q)||!ref||!sOwner||!['Shipped','Scheduled','Cancelled'].includes(sState)){review('invalid_shipment',s.row,names[2],sOwner);uncertain=true;continue;}\n   if(sState==='Shipped'){shipped+=q;refs.push(ref);shippingOwners.add(sOwner);}\n }\n if(uncertain)continue;\n if(shipped>qty){review('shipped_exceeds_allocation');continue;}\n if(status==='Cancelled'&&links.some(({v})=>v[5]==='Scheduled'))review('cancelled_allocation_has_scheduled_shipment');\n const remaining=status==='Allocated'?qty-shipped:0;\n if(shipped||remaining)impacts.push({order,line,allocationId:id,allocationRow:r.row,countForWarehouseReview:remaining,countAlreadyShipped:shipped,warehouseOwner:owner,shipmentRefs:refs,shippingOwners:[...shippingOwners]});\n}\nconst distinctOrders=new Set(impacts.map(x=>x.order));\nreturn result(ambiguous.length||reviews.length?'incomplete_trace':impacts.length?'affected_orders':'no_matches_in_export',\n ambiguous.length||reviews.length?'Missing or conflicting links make this list partial. Verify source records before shipment decisions.':impacts.length?'Orders linked to the rejected lot require follow-up.':'No linked orders found in the available records.',\n {...context,impacts,reviews,ambiguous,ordersFound:distinctOrders.size});\n"
+      }
+    },
+    {
+      "id": "2d39acdd-9364-4a9a-bfd3-000000000005",
+      "name": "Setup Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -500
+      ],
+      "parameters": {
+        "width": 1150,
+        "height": 445,
+        "content": "## Rejected Lot Order Tracing\n1. Create Quality Incidents, Lot Allocations and Shipment Lines tabs using the README headers. Use complete exports from the same reporting period.\n2. Match SKU and Lot ID. Use unique allocation and shipment line IDs and whole quantities in the same unit.\n3. Connect Google Sheets and set spreadsheetId and incidentId in Incident Settings. Run manually.\n4. Check remaining and shipped quantities separately. Resolve incomplete links before making decisions. The workflow cannot hold shipments."
+      }
+    }
+  ],
+  "connections": {
+    "Start Lot Trace": {
+      "main": [
+        [
+          {
+            "node": "Incident Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Incident Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Quality and Logistics Records",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Quality and Logistics Records": {
+      "main": [
+        [
+          {
+            "node": "Affected Orders Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
